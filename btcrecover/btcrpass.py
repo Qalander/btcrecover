@@ -3321,6 +3321,126 @@ class WalletBIP38(object):
         return False, count
 
 
+############### WIF Key Recovery ###############
+
+# @register_wallet_class - not a "registered" wallet since there are no wallet files nor extracts
+class WalletWIF(object):
+    """
+    Recover a raw WIF (Wallet Import Format) private key where some characters
+    are unknown. Uses WIF's built-in Base58Check checksum as a fast pre-filter:
+    only ~1 in 4 billion candidates have a valid checksum, so the expensive
+    elliptic curve address derivation is almost never reached.
+
+    Usage:
+        python btcrecover.py --wallet-type wif --addrs <BTC_ADDRESS> --tokenlist tokens.txt
+
+    tokenlist.txt example (24 unknown middle characters):
+        L1MmoBybKiGM%24,24[123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz]QM3a1nsfDx9TKCdU
+    """
+    opencl_algo = -1
+
+    def __init__(self, loading=False):
+        global ecdsa, base58
+        assert loading, "use load_from_* to create a " + self.__class__.__name__
+        try:
+            import ecdsa as _ecdsa
+            ecdsa = _ecdsa
+        except ImportError:
+            exit("\nERROR: Cannot load ecdsa module. Run: pip3 install ecdsa")
+        from lib.cashaddress import base58 as _base58
+        base58 = _base58
+
+    def __repr__(self):
+        return "<WalletWIF: target={}>".format(
+            self._target_address.decode("ascii", "replace") if hasattr(self, "_target_address") else "unset"
+        )
+
+    def passwords_per_seconds(self, seconds):
+        # Checksum validation is fast (~5M/s); EC derivation is rare.
+        return max(int(500000 * seconds), 1)
+
+    @staticmethod
+    def is_wallet_file(wallet_file):
+        return False
+
+    def set_address(self, address):
+        """Set the target Bitcoin address (1... format) to search for."""
+        if isinstance(address, str):
+            address = address.encode("ascii")
+        self._target_address = address
+
+    # This is the time-consuming function executed by worker thread(s).
+    # Returns (password, count) if found, or (False, count) if not.
+    def return_verified_password_or_false(self, passwords):
+        l_b58decode_check    = base58.b58decode_check
+        l_b58encode_check    = base58.b58encode_check
+        l_ecdsa              = ecdsa
+        l_sha256             = hashlib.sha256
+        l_new                = hashlib.new
+        target               = self._target_address
+
+        for count, password in enumerate(passwords, 1):
+            # Normalise to a plain string
+            if isinstance(password, bytes):
+                wif = password.decode("ascii", "ignore").strip()
+            else:
+                wif = password.strip()
+
+            # ----------------------------------------------------------------
+            # Step 1 — FAST: Base58Check checksum validation
+            # Only ~1 in 2^32 (~4 billion) random Base58 strings pass this.
+            # Cost: 2× SHA256 hashes.
+            # ----------------------------------------------------------------
+            try:
+                raw = l_b58decode_check(wif)
+            except Exception:
+                continue  # invalid checksum — discard immediately
+
+            # ----------------------------------------------------------------
+            # Step 2 — Validate WIF structure
+            # Compressed: 0x80 + 32-byte key + 0x01  (len == 34)
+            # Uncompressed: 0x80 + 32-byte key        (len == 33)
+            # ----------------------------------------------------------------
+            if raw[0:1] != b"\x80":
+                continue
+            if len(raw) == 34 and raw[-1:] == b"\x01":
+                privkey       = raw[1:33]
+                is_compressed = True
+            elif len(raw) == 33:
+                privkey       = raw[1:33]
+                is_compressed = False
+            else:
+                continue
+
+            # ----------------------------------------------------------------
+            # Step 3 — SLOW (rarely reached): derive the Bitcoin address and
+            # compare against the target.  Cost: 1× EC scalar multiply.
+            # hash160(pubkey) = RIPEMD160(SHA256(pubkey))  — done via hashlib
+            # ----------------------------------------------------------------
+            try:
+                sk  = l_ecdsa.SigningKey.from_string(privkey, curve=l_ecdsa.SECP256k1)
+                vk_bytes = sk.verifying_key.to_string()  # 64 bytes (x || y)
+                if is_compressed:
+                    prefix = b"\x02" if vk_bytes[31] % 2 == 0 else b"\x03"
+                    pubkey = prefix + vk_bytes[:32]
+                else:
+                    pubkey = b"\x04" + vk_bytes
+
+                # P2PKH address: Base58Check( 0x00 + RIPEMD160(SHA256(pubkey)) )
+                ripemd = l_new("ripemd160", l_sha256(pubkey).digest()).digest()
+                address = l_b58encode_check(b"\x00" + ripemd)
+                if isinstance(address, str):
+                    address = address.encode("ascii")
+
+                if address == target:
+                    return wif, count
+
+            except Exception:
+                continue
+
+        return False, count
+
+
 ############### BIP-39 ###############
 
 # @register_wallet_class - not a "registered" wallet since there are no wallet files nor extracts
@@ -4443,6 +4563,9 @@ def init_parser_common():
         bip39_group.add_argument("--mnemonic",  metavar="MNEMONIC",       help="Your best guess of the mnemonic (if not entered, you will be prompted)")
         bip39_group.add_argument("--mnemonic-prompt", action="store_true", help="prompt for the mnemonic guess via the terminal (default: via the GUI)")
         bip39_group.add_argument("--wallet-type",     metavar="TYPE",      help="the wallet type, e.g. ethereum (default: bitcoin)")
+        wif_group = parser_common.add_argument_group("WIF Private Key Recovery (partial key with missing characters)")
+        wif_group.add_argument("--wif", action="store_true",
+                               help="recover a raw WIF private key using wildcard patterns; requires --addrs with the target Bitcoin address")
         gpu_group = parser_common.add_argument_group("GPU acceleration")
         gpu_group.add_argument("--enable-gpu", action="store_true",     help="enable experimental OpenCL-based GPU acceleration (only supports Bitcoin Core wallets and extracts)")
         gpu_group.add_argument("--global-ws",  type=int, nargs="+",     default=[4096], metavar="PASSWORD-COUNT", help="OpenCL global work size (default: 4096)")
@@ -5005,10 +5128,12 @@ def parse_arguments(effective_argv, wallet = None, base_iterator = None,
     ##############################
 
     # --bip39 is implied if any bip39 option is used
-    for action in bip39_group._group_actions:
-        if args.__dict__[action.dest]:
-            args.bip39 = True
-            break
+    # (but not when --wif is used, since --addrs is shared between bip39 and wif modes)
+    if not args.wif:
+        for action in bip39_group._group_actions:
+            if args.__dict__[action.dest]:
+                args.bip39 = True
+                break
 
     # --mkey and --privkey are deprecated synonyms of --data-extract
     if args.mkey or args.privkey:
@@ -5023,11 +5148,12 @@ def parse_arguments(effective_argv, wallet = None, base_iterator = None,
     if args.yoroi_master_password:  required_args += 1
     if args.brainwallet:            required_args += 1
     if args.warpwallet:             required_args += 1
+    if args.wif:                    required_args += 1
     if args.listpass:               required_args += 1
     if wallet:                      required_args += 1
     if required_args != 1 and (args.seedgenerator == False):
-        assert not wallet, 'custom wallet object not permitted with --wallet, --data-extract, --brainwallet, --warpwallet, --bip39, --yoroi-master-password, --bip38_enc_privkey, or --listpass'
-        error_exit("argument --wallet (or --data-extract, --bip39, --brainwallet, --warpwallet, --yoroi-master-password, --bip38_enc_privkey, or --listpass, exactly one) is required")
+        assert not wallet, 'custom wallet object not permitted with --wallet, --data-extract, --brainwallet, --warpwallet, --bip39, --yoroi-master-password, --bip38_enc_privkey, --wif, or --listpass'
+        error_exit("argument --wallet (or --data-extract, --bip39, --brainwallet, --warpwallet, --yoroi-master-password, --bip38_enc_privkey, --wif, or --listpass, exactly one) is required")
 
     # If specificed, use a custom wallet object instead of loading a wallet file or data-extract
     global loaded_wallet
@@ -5063,6 +5189,13 @@ def parse_arguments(effective_argv, wallet = None, base_iterator = None,
             loaded_wallet = WalletBIP38(args.bip38_enc_privkey, args.bip38_currency)
         else:
             loaded_wallet = WalletBIP38(args.bip38_enc_privkey)
+
+    # WIF private key recovery with checksum pre-filter
+    if args.wif:
+        if not args.addrs:
+            error_exit("--addrs <bitcoin-address> is required when using --wif")
+        loaded_wallet = WalletWIF(loading=True)
+        loaded_wallet.set_address(args.addrs[0])
 
     # Parse --bip39 related options, and create a WalletBIP39 object
     if args.bip39:
